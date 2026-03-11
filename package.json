@@ -1,0 +1,47 @@
+{
+  "name": "sql-srv-guardian",
+  "version": "1.0.0",
+  "description": "CLI that analyzes SQL Server query performance via DMVs and execution plans",
+  "main": "dist/index.js",
+  "bin": {
+    "sql-srv-guardian": "./dist/index.js"
+  },
+  "files": [
+    "dist/**/*"
+  ],
+  "scripts": {
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc",
+    "prepublishOnly": "npm run build",
+    "analyze": "ts-node src/index.ts"
+  },
+  "keywords": [
+    "sqlserver",
+    "mssql",
+    "performance",
+    "query-analyzer",
+    "dmv",
+    "execution-plan",
+    "slow-queries"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/9-labs/sql-srv-guardian.git"
+  },
+  "dependencies": {
+    "chalk": "^4.1.2",
+    "commander": "^12.1.0",
+    "fast-xml-parser": "^4.5.0",
+    "mssql": "^11.0.0"
+  },
+  "devDependencies": {
+    "@types/mssql": "^9.1.9",
+    "@types/node": "^20.14.0",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.5.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
