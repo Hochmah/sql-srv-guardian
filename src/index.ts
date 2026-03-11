@@ -4,7 +4,7 @@ import { Command } from 'commander';
 import * as sql from 'mssql';
 import chalk from 'chalk';
 import { collectSlowQueries, fetchTableIndexes, InsufficientPermissionsError } from './collector';
-import { fetchPlan, ExplainNode } from './planner';
+import { fetchPlan, fetchEstimatedPlanFromText, ExplainNode } from './planner';
 import { analyzeAll } from './analyzer';
 import { printReport, printSkippedQueries, SkippedQuery } from './reporter';
 
@@ -46,7 +46,13 @@ program
       const skipped: SkippedQuery[] = [];
 
       for (const sq of slowQueries) {
-        const outcome = await fetchPlan(pool, sq.planHandle);
+        let outcome = await fetchPlan(pool, sq.planHandle);
+
+        // Fallback: if cached plan was evicted, generate an estimated plan from query text
+        if (!outcome.ok && outcome.reason.includes('Plan not found in cache')) {
+          outcome = await fetchEstimatedPlanFromText(pool, sq.query);
+        }
+
         if (outcome.ok) {
           plans.push({ slowQuery: sq, plan: outcome.plan, estimated: outcome.estimated });
         } else {
@@ -101,7 +107,7 @@ program
       process.exitCode = 1;
     } finally {
       if (pool) {
-        await pool.close().catch(() => {});
+        await pool.close().catch(() => { });
       }
     }
   });

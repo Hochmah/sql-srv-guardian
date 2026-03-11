@@ -32,6 +32,9 @@ export type ExplainOutcome = ExplainSuccess | ExplainFailure;
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: '@_',
+  processEntities: false,
+  htmlEntities: false,
+  maxNestedTags: 512,
   isArray: (name) =>
     name === 'RelOp' ||
     name === 'ColumnReference' ||
@@ -276,33 +279,63 @@ function parseRelOp(relOp: Record<string, unknown>): ExplainNode {
   };
 }
 
-function findRootRelOp(parsed: Record<string, unknown>): Record<string, unknown> | null {
-  // Navigate: ShowPlanXML > BatchSequence > Batch > Statements > StmtSimple > QueryPlan > RelOp
-  const showPlan = parsed['ShowPlanXML'] as Record<string, unknown> | undefined;
-  if (!showPlan) return null;
+/**
+ * Recursively search the parsed XML tree for all QueryPlan > RelOp nodes.
+ * This handles stored procedures, conditional blocks (StmtCond), batches,
+ * and any other nesting depth that SQL Server may produce.
+ */
+function collectRelOps(obj: unknown, depth: number = 0): Array<Record<string, unknown>> {
+  if (!obj || typeof obj !== 'object' || depth > 40) return [];
 
-  const batchSequence = showPlan['BatchSequence'] as Record<string, unknown> | undefined;
-  if (!batchSequence) return null;
-
-  const batch = batchSequence['Batch'] as Record<string, unknown> | undefined;
-  if (!batch) return null;
-
-  const statements = batch['Statements'] as Record<string, unknown> | undefined;
-  if (!statements) return null;
-
-  // StmtSimple may be an object or array
-  let stmtSimple = statements['StmtSimple'] as Record<string, unknown> | Array<Record<string, unknown>> | undefined;
-  if (Array.isArray(stmtSimple)) {
-    stmtSimple = stmtSimple[0];
+  if (Array.isArray(obj)) {
+    const results: Array<Record<string, unknown>> = [];
+    for (const item of obj) {
+      results.push(...collectRelOps(item, depth + 1));
+    }
+    return results;
   }
-  if (!stmtSimple) return null;
 
-  const queryPlan = stmtSimple['QueryPlan'] as Record<string, unknown> | undefined;
-  if (!queryPlan) return null;
+  const record = obj as Record<string, unknown>;
+  const results: Array<Record<string, unknown>> = [];
 
-  const relOp = queryPlan['RelOp'];
-  if (Array.isArray(relOp)) return relOp[0] as Record<string, unknown>;
-  return relOp as Record<string, unknown> | null;
+  // If this node has a QueryPlan child, extract its RelOp
+  if (record['QueryPlan']) {
+    const qpRaw = record['QueryPlan'];
+    const qp = (Array.isArray(qpRaw) ? qpRaw[0] : qpRaw) as Record<string, unknown> | undefined;
+    if (qp && typeof qp === 'object') {
+      const relOp = qp['RelOp'];
+      if (relOp) {
+        if (Array.isArray(relOp)) {
+          results.push(relOp[0] as Record<string, unknown>);
+        } else if (typeof relOp === 'object') {
+          results.push(relOp as Record<string, unknown>);
+        }
+      }
+    }
+  }
+
+  // Recurse into all non-attribute children (skip QueryPlan since we already handled it)
+  for (const key of Object.keys(record)) {
+    if (key.startsWith('@_') || key === '#text' || key === 'QueryPlan') continue;
+    results.push(...collectRelOps(record[key], depth + 1));
+  }
+
+  return results;
+}
+
+function findRootRelOp(parsed: Record<string, unknown>): Record<string, unknown> | null {
+  const relOps = collectRelOps(parsed);
+  if (relOps.length === 0) return null;
+  if (relOps.length === 1) return relOps[0];
+
+  // Multiple statements found (e.g. stored proc body) — wrap in a synthetic
+  // Batch node so the tree walker processes all of them.
+  return {
+    '@_PhysicalOp': 'Batch',
+    '@_LogicalOp': 'Batch',
+    '@_EstimateRows': '0',
+    'RelOp': relOps,
+  } as Record<string, unknown>;
 }
 
 export async function fetchPlan(
@@ -332,5 +365,83 @@ export async function fetchPlan(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return { ok: false, reason: message };
+  }
+}
+
+/**
+ * Extract undeclared @Variable references from query text and prepend
+ * DECLARE statements so SHOWPLAN_XML can compile the query.
+ */
+function wrapWithDeclares(queryText: string): string {
+  // Find all @Param references (excluding @@system variables)
+  const matches = queryText.match(/(?<![@@\w])@([A-Za-z_]\w*)/g);
+  if (!matches) return queryText;
+
+  const unique = [...new Set(matches)];
+  const declares = unique
+    .map((v) => `DECLARE ${v} SQL_VARIANT;`)
+    .join(' ');
+  return `${declares}\n${queryText}`;
+}
+
+/**
+ * Generate an estimated execution plan from query text using SET SHOWPLAN_XML ON.
+ * This does NOT execute the query — only compiles it to produce the plan XML.
+ * Uses a separate connection to avoid affecting the main pool's SHOWPLAN state.
+ */
+export async function fetchEstimatedPlanFromText(
+  pool: sql.ConnectionPool,
+  queryText: string
+): Promise<ExplainOutcome> {
+  let conn: sql.Request | undefined;
+  try {
+    // Use a new request — SHOWPLAN_XML is session-scoped so we toggle it on/off
+    conn = pool.request();
+
+    await conn.batch('SET SHOWPLAN_XML ON');
+
+    let result: sql.IResult<Record<string, unknown>>;
+    try {
+      result = await conn.batch(wrapWithDeclares(queryText));
+    } catch (firstErr) {
+      // If the original query fails (e.g. undeclared variables already handled),
+      // don't retry — just propagate
+      throw firstErr;
+    } finally {
+      // Always turn off SHOWPLAN_XML to avoid polluting the connection
+      await conn.batch('SET SHOWPLAN_XML OFF').catch(() => { });
+    }
+
+    // The result contains the XML plan in the first column of the first row
+    if (
+      !result.recordset ||
+      result.recordset.length === 0
+    ) {
+      return { ok: false, reason: 'SHOWPLAN_XML returned no plan output' };
+    }
+
+    const firstRow = result.recordset[0];
+    const xmlString = String(
+      firstRow['Microsoft SQL Server 2005 XML Showplan'] ??
+      firstRow['XML_F52E2B61-18A1-11d1-B105-00805F49916B'] ??  // SQL 2019+ column name
+      Object.values(firstRow)[0] ?? ''
+    );
+
+    if (!xmlString) {
+      return { ok: false, reason: 'SHOWPLAN_XML returned empty plan' };
+    }
+
+    const parsed = xmlParser.parse(xmlString) as Record<string, unknown>;
+    const rootRelOp = findRootRelOp(parsed);
+    if (!rootRelOp) {
+      return { ok: false, reason: 'Could not locate RelOp root in estimated plan XML' };
+    }
+
+    const plan = parseRelOp(rootRelOp);
+    return { ok: true, plan, estimated: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    // Common errors: syntax errors in incomplete query text, permission issues
+    return { ok: false, reason: `Estimated plan failed: ${message}` };
   }
 }
